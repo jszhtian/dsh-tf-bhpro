@@ -8,7 +8,8 @@
 
 - **Oscillate**（0–100）：直接速度，映射到玩具的 1–15 档（`round(speed * 15 / 100)`，下限 1 档）。
 - **HwPositionWithDuration**（位置 0–100 + 时长毫秒；v3 客户端的 `LinearCmd` 会被 Buttplug 转成它）：
-  按 2–4 秒滑动窗口估算运动频率 → 映射到 1–15 档，并根据节奏 / 振幅自动选择设备模式 1–4。
+  短时长行程按 2–4 秒滑动窗口估算运动频率 → 映射到 1–15 档，并根据节奏 / 振幅自动选择设备模式 1–4；
+  长时长移动（默认 ≥3 秒，例如 Intiface Toggle Oscillation 的 3000ms 方波）则在每个位置变化（上升沿、下降沿各一次）触发一次 MODE 1 单次脉冲，驱动序列完成后保持 0.45 秒再自动 STOP，从首帧 MODE 写入到停止约 1.15–1.3 秒（开环，不是定位）。
 
 数据流：
 
@@ -118,7 +119,7 @@ Device Added: 0 - Kinky Makers OSSM
 
 ### 5. 验证
 
-- 用游戏或任意 Buttplug 客户端连 `ws://127.0.0.1:12345`，在设备列表选 `Kinky Makers OSSM`，发送 Oscillate 或 Linear / HwPositionWithDuration 命令。
+- 用游戏或任意 Buttplug 客户端连 `ws://127.0.0.1:12345`，在设备列表选 `Kinky Makers OSSM`，发送 Oscillate 或 Linear / HwPositionWithDuration 命令（也可在设备页点 Toggle Oscillation 验证长 duration 的边沿脉冲）。
 - 桥接窗口应出现 `[cmd] ossm set:speed=...`（Oscillate）或 `[piston] ... -> speed=...` / `[toy] sn=... frame=...`（Linear / BLE 写帧），同时设备有动作。
 - 停止命令后约 1.5 秒无新命令，桥接会写 `RUN=2` 停下（idle 保护）。
 
@@ -177,6 +178,8 @@ BLE 地址从脚本同目录的 `bridge-config.json` 读取：
 | `TF_BHPRO_MODE_DWELL` | `2.0` | 两次自动切换模式之间的最短间隔秒数 |
 | `TF_BHPRO_MODE_VOTES` | `2` | 节奏投票所需的最少暂停记录条数 |
 | `TF_BHPRO_RHYTHM_STALE` | `12` | 多久没有新暂停后节奏记忆衰减回振幅分档 |
+| `TF_BHPRO_EDGE_MIN_DUR` | 等于 `TF_BHPRO_WINDOW`（默认 `3.0`） | duration ≥ 此秒数的 Linear 移动走边沿单次脉冲；`0` 关闭该分支、全部回频率逻辑 |
+| `TF_BHPRO_EDGE_PULSE` | `0.45` | writer 完成 MODE / LEVEL 驱动序列后额外保持的秒数，到期 STOP；从首帧 MODE 到 STOP 约 1.15–1.3s（含 0.35s 写间隔和 tick） |
 
 ### Linear 转换与模式策略（摘要）
 
@@ -187,6 +190,7 @@ BLE 地址从脚本同目录的 `bridge-config.json` 读取：
 - 没有节奏证据时按振幅分档：≥0.78 → MODE 1，≥0.50 → MODE 2，≥0.29 → MODE 3，其余 → MODE 4。候选模式需连续 3 个 tick 且满足 2 秒间隔才切换。
 - 设备能力：Mode 1 连续；Mode 2 / 3 / 4 分别每动 3 / 7 / 10 个周期暂停一次。
 - 注意：刚进入新节奏时暂停票数还没攒够，会先按振幅给一个默认模式，之后才稳定到正确模式（正常瞬态）。
+- **慢速 / 长时长 Linear（边沿单次脉冲）**：duration ≥ `EDGE_MIN_DUR` 且位置相对上次变化时，不再估算频率：上、下沿各触发一次短脉冲，强制 MODE 1，LEVEL = round(|Δ位置|×15)（全幅 15 档、移动 60% → 9 档）。writer 完成 MODE / LEVEL 驱动序列后保持 `EDGE_PULSE` 秒再 STOP（软件开环，不定位；从首帧到停止约 1.15–1.3 秒）；新边沿覆盖旧脉冲、同位置 hold 提前结束脉冲。首条命令只记住基准位置、不动作。日志：`[edge] slow Linear move ... pulse`、`[edge] pulse complete ... -> stop`。
 
 ## 六、常见问题
 
@@ -225,4 +229,5 @@ idle 保护：1.5 秒（`TF_BHPRO_IDLE_TIMEOUT`）无新命令会写 STOP；Line
 
 - Windows，Python 3.13，bleak 3.1.0，websockets 17.4，Intiface Central 3.2.2+46。
 - 已用 v4 客户端（Oscillate / HwPositionWithDuration）与 v3 游戏客户端（LinearCmd）端到端验证，真机响应正常。
+- 2026-12-21 追加真机验证长时长 Linear：100→0→100→0、每条 Duration=3000ms、每 3 秒一条；第一条 100 仅基准，之后三个边沿各触发 MODE 1 + LEVEL 15 + 自动 STOP，设备状态通知确认。
 - 实测日志：Intiface `Device Added: 0 - Kinky Makers OSSM`；桥接 `[toy] sn=... frame=...` 写出 MODE / LEVEL / RUN 帧。

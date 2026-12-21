@@ -27,6 +27,15 @@
 #     final estimate = max(flip, velocity), EMA smoothed (alpha 0.5 per tick).
 #   * Frequency maps to LEVEL 1..15 between TF_BHPRO_FREQ_MIN and
 #     TF_BHPRO_FREQ_MAX Hz.
+#   * Slow moves: one stream command whose duration is at least the sampling
+#     window can never produce two usable samples inside that window. Such a
+#     move is an edge, not a frequency: each target change triggers ONE short
+#     pulse in MODE 1 (the "Toggle Oscillation" square wave therefore gets one
+#     pulse on the rising edge and one on the falling edge). Pulse LEVEL is
+#     derived from the moved distance. After the MODE/LEVEL drive sequence
+#     (including its trailing frame gap) the pulse is held for
+#     TF_BHPRO_EDGE_PULSE seconds and then stopped (plus tick delay); fast
+#     stroke streams keep using the frequency path above.
 #   * Mode (TF_BHPRO_AUTO_MODE=1): a rhythm vote over completed pauses
 #     (3 / 7 / 10 stroke cycles -> MODE 2 / 3 / 4) takes priority; when
 #     there is no recent rhythm evidence the amplitude band picks
@@ -55,6 +64,10 @@
 #   TF_BHPRO_MODE_DWELL   min seconds between automatic mode changes (default 2.0)
 #   TF_BHPRO_MODE_VOTES   pauses needed to vote a rhythm mode (default 2)
 #   TF_BHPRO_RHYTHM_STALE seconds without a new pause before rhythm memory fades (default 12)
+#   TF_BHPRO_EDGE_MIN_DUR Linear move duration in seconds at/above which a
+#                         move is treated as a slow edge (default = WINDOW, 0=off)
+#   TF_BHPRO_EDGE_PULSE   on-time in seconds of one edge-triggered MODE 1 pulse
+#                         after its drive frames were applied (default 0.45)
 
 import asyncio
 import json
@@ -109,6 +122,8 @@ PAUSE_MAX = float(os.environ.get('TF_BHPRO_PAUSE_MAX', '3.0'))
 MODE_DWELL = float(os.environ.get('TF_BHPRO_MODE_DWELL', '2.0'))
 MODE_VOTES = int(os.environ.get('TF_BHPRO_MODE_VOTES', '2'))
 RHYTHM_STALE = float(os.environ.get('TF_BHPRO_RHYTHM_STALE', '12.0'))
+EDGE_MIN_DUR_S = max(0.0, float(os.environ.get('TF_BHPRO_EDGE_MIN_DUR', str(WINDOW_S))))
+EDGE_PULSE_S = max(0.0, float(os.environ.get('TF_BHPRO_EDGE_PULSE', '0.45')))
 
 POS_MAX = 100.0  # OSSM hw_position_with_duration range 0..100
 
@@ -268,6 +283,9 @@ class SharedState:
     in_pause: bool = False    # silence gap after the last Linear command
     pause_start: float = 0.0
     pauses: deque = field(default_factory=deque)  # (t, cycles, pause_s)
+    # Slow-move edge pulses. pulse_until is +inf between the trigger and the
+    # writer finishing its drive frames; the writer then arms the deadline.
+    pulse_until: float = 0.0
 
     def latest_source(self):
         t = max(self.last_linear_time, self.last_osc_time, self.last_vibrate_time)
@@ -290,6 +308,8 @@ class SharedState:
         return 0
 
     def target_mode(self) -> int:
+        if self.lin_state == 'pulsing':
+            return 1  # edge-triggered single strokes always use continuous MODE 1
         if AUTO_MODE and 1 <= self.pending_mode <= 4:
             return self.pending_mode
         return max(1, min(4, MODE_FIXED))
@@ -302,8 +322,13 @@ class SharedState:
                 self.pauses.popleft()
         self.turn_count = 0
 
-    def on_linear_stream(self, now: float, pos: int, dur_ms: int):
-        """Feed one OSSM stream:pos:dur command into the holding logic."""
+    def on_linear_stream(self, now: float, pos: int, dur_ms: int) -> bool:
+        """Feed one OSSM stream:pos:dur command.
+
+        Returns True when the command is a slow move that triggered one
+        edge-pulse. Fast moves (dur below EDGE_MIN_DUR_S) keep using the
+        original frequency/hold state machine.
+        """
         p = max(0.0, min(1.0, pos / POS_MAX))
         self.last_linear_time = now
         self.last_linear_dur_s = max(dur_ms, 50) / 1000.0
@@ -312,31 +337,60 @@ class SharedState:
             self.prev_pos = p
             self.lin_state = 'holding'
             self.hold_since = now
-            return
+            return False
         dp = p - self.prev_pos
         if abs(dp) <= DEADBAND:
             # Same position as the previous command -> controller holds here.
             if self.in_pause:
                 self.record_pause(now, now - self.pause_start)
                 self.in_pause = False
+            was_pulsing = self.lin_state == 'pulsing'
             if self.lin_state != 'holding':
                 self.lin_state = 'holding'
                 self.hold_since = now
+            if was_pulsing:
+                # A hold arriving during a burst ends that one actuation now.
+                self.linear_speed = 0
+                self.pulse_until = 0.0
             self.prev_pos = p
-            return
+            return False
+        d = 1 if dp > 0 else -1
+        dur_s = max(dur_ms, 50) / 1000.0
+        if EDGE_MIN_DUR_S > 0 and dur_s + 1e-9 >= EDGE_MIN_DUR_S:
+            # A single move longer than the sampling window is an edge, not
+            # a frequency. Trigger one discrete pulse whatever the direction
+            # (rising 0->1 and falling 1->0 both count as one actuation).
+            # Strength follows the distance moved: full stroke -> LEVEL 15.
+            level = max(1, min(15, int(round(abs(dp) * 15.0))))
+            self.lin_state = 'pulsing'
+            self.pulse_until = float('inf')  # armed by the writer after driving
+            self.linear_speed = level * 100 // 15
+            self.freq_ema = 0.0
+            self.samples.clear()
+            self.reversals.clear()
+            self.turn_count = 0
+            self.in_pause = False
+            self.hold_since = 0.0
+            self.last_dir = d
+            self.last_move_time = now
+            self.prev_pos = p
+            return True
         # A command that actually moves: close any pause that just ended.
         resumed = self.in_pause or self.lin_state != 'moving'
+        was_pulsing = self.lin_state == 'pulsing'
         if self.in_pause:
             self.record_pause(now, now - self.pause_start)
             self.in_pause = False
         elif self.lin_state == 'holding' and self.hold_since > 0:
             self.record_pause(now, now - self.hold_since)
-        d = 1 if dp > 0 else -1
         if resumed:
             # Starting a new stroke train: forget the old window.
             self.samples.clear()
             self.reversals.clear()
             self.freq_ema = 0.0
+            self.pulse_until = 0.0
+            if was_pulsing:
+                self.linear_speed = 0
             self.last_dir = d
             self.lin_state = 'moving'
             self.turn_count = 0
@@ -344,10 +398,10 @@ class SharedState:
             self.reversals.append(now)
             self.last_dir = d
             self.turn_count += 1
-        dur_s = max(dur_ms, 50) / 1000.0
         self.samples.append((now, self.prev_pos, p, dur_s, d))
         self.prev_pos = p
         self.last_move_time = now
+        return False
 
     def reset_linear_to_idle(self):
         self.linear_speed = 0
@@ -357,6 +411,7 @@ class SharedState:
         self.last_dir = 0
         self.samples.clear()
         self.reversals.clear()
+        self.pulse_until = 0.0
         # keep prev_pos: remember the last requested position
 
 
@@ -373,6 +428,7 @@ class Bridge:
         self._gatt_lock = asyncio.Lock()
         self._mode_stable = 0
         self._mode_changed_at = 0.0
+        self._pulse_gen = 0
         self._writer_task = None
         self._proc_task = None
         self._idle_task = None
@@ -434,9 +490,16 @@ class Bridge:
         while True:
             await self._pending.wait()
             self._pending.clear()
+            gen = self._pulse_gen
             try:
                 await self.apply_speed(st.desired())
                 last_err_print = 0.0
+                # Arm the single-pulse timeout only after the MODE/LEVEL
+                # frames were applied. A newer edge (different gen) arms its
+                # own deadline; a failed write is replayed after reconnect.
+                if (st.lin_state == 'pulsing' and gen == self._pulse_gen
+                        and st.linear_speed > 0):
+                    st.pulse_until = time.monotonic() + EDGE_PULSE_S
             except Exception as exc:
                 now = time.monotonic()
                 if now - last_err_print > 5.0:
@@ -454,6 +517,15 @@ class Bridge:
             while st.reversals and now - st.reversals[0] > WINDOW_S:
                 st.reversals.popleft()
             check_linear_pause(st, now)
+            if st.lin_state == 'pulsing':
+                if st.pulse_until != float('inf') and now >= st.pulse_until:
+                    print(f'[edge] pulse complete at pos={st.prev_pos:.3f} -> stop', flush=True)
+                    st.linear_speed = 0
+                    st.pulse_until = 0.0
+                    st.lin_state = 'holding'
+                    st.hold_since = now
+                    self._pending.set()
+                continue
             if st.lin_state == 'holding':
                 elapsed = now - st.hold_since if st.hold_since > 0 else 0.0
                 if elapsed >= HOLD_GRACE and st.linear_speed > 0:
@@ -673,7 +745,14 @@ class Bridge:
             kind = info[0]
             if kind == 'linear':
                 _, pos, dur = info
-                st.on_linear_stream(now, pos, dur)
+                triggered = st.on_linear_stream(now, pos, dur)
+                if triggered:
+                    self._pulse_gen += 1
+                    print(
+                        f'[edge] slow Linear move ({dur} ms) at pos={st.prev_pos:.3f} '
+                        f'-> Mode 1 level={level_from_speed(st.linear_speed)} pulse',
+                        flush=True,
+                    )
                 # Every Linear frame must wake the writer. The first one can
                 # switch latest_source from osc to linear, making desired()
                 # drop to zero immediately; without this event the previous

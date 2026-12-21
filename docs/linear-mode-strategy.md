@@ -25,6 +25,29 @@
 - 恢复移动（新行程）时清空样本 / 翻转时间 / EMA，避免旧节奏污染。
 - 空闲：超过 `IDLE_TIMEOUT(1.5s)` 没有 Linear 命令（长命令用 `duration+0.5s`）→ 停止并回 idle。
 
+### 2.1 慢速移动 / 长 duration：边沿单次脉冲（2026-12-21 新增）
+
+Intiface 的 Linear 面板点 **Toggle Oscillation**（Duration 3000ms、范围 0–100）时，每 3 秒只发一条
+`stream:100:3000` / `stream:0:3000`：一条命令就代表整段移动，并不是连续的行程流。旧逻辑只在到达时打一个样本，
+窗口内凑不出两个点，速度只闪一下 LEVEL 1 就归零，表现为“不响应”。
+
+- **判定**：命令的 `duration` 不短于采样窗口（`duration >= EDGE_MIN_DUR_S`，默认等于 `WINDOW_S`，即 3000ms
+  会触发、2999ms 仍走频率通道）。与上一次请求位置相比有实际变化（超出 `DEADBAND`）才算一个边沿；同位置命令是 holding。
+- **触发**：每个改变的 target 只触发一次短脉冲，**上升沿（0→100）和下降沿（100→0）各一次**；不再用频率估算，
+  不参与 AUTO_MODE 的振幅 / 节奏投票。设备没有原生“位置伺服 / 单次行程”命令，所以“单次作动”实现为
+  **强制 MODE 1 + 按移动距离取 LEVEL + 定时 STOP** 的短连续脉冲（软件开环，不是到达某个物理位置）。
+- **强度**：`level = clamp(round(|Δp| * 15), 1, 15)`；全行程 → LEVEL 15（speed 100），移动 60% → LEVEL 9。
+- **时长**：不按请求里的 3000ms 持续运行。writer 执行完 `apply_speed`（MODE、LEVEL 两帧各带一次 `FRAME_GAP=0.35s` 的尾部等待）后才把 `pulse_until` 设为当前时间 + `TF_BHPRO_EDGE_PULSE=0.45s`，再由 processor 每 `TICK=0.15s` 检查到期并写 `RUN=2`。因此从 **LEVEL 帧写入到 STOP 约 0.8–0.95s**，从 **首帧 MODE 写入（实际开动）到 STOP 约 1.15–1.3s**；`EDGE_PULSE` 是驱动序列完成后的额外保持时间，不是物理总时长。
+- **覆盖与取消**：脉冲期间来的新边沿覆盖旧脉冲（writer 按 generation 只给最新一次计时）；同位置 hold 到达会立刻结束
+  脉冲；较短 duration 的新移动命令会退回频率通道并清掉脉冲超时；空闲保护 / 断线重连仍照常生效。
+- **首帧仅学习基准位置**：`prev_pos is None` 时第一条命令只被记住、不触发脉冲（因为不知道此前在哪里）。
+  因此 Toggle 第一次发出的 100 只作为基准，**3 秒后的 0 是第一次可听到/看到的作动**，之后 100 / 0 每个边沿各一次。
+- **关闭**：`TF_BHPRO_EDGE_MIN_DUR=0` 关闭边沿分支（全部回旧频率逻辑）；`TF_BHPRO_EDGE_PULSE=0` 基本不保持脉冲。
+- **日志**：`[edge] slow Linear move (3000 ms) at pos=0.000 -> Mode 1 level=15 pulse`，随后
+  `[toy] ... 1e 01`（MODE 1）、`... 1f 0f`（LEVEL 15），到期 `[edge] pulse complete ... -> stop` 与 `... 1d 02`。
+  离线回归见 `buttplug/tests/test_slow_linear_edge.py`（状态机 + 缩放的真实异步 writer/processor 三组脉冲写帧）。
+- **2026-12-21 19:26 真机实测**：v4 客户端（本地验证探针 `long_linear_probe.mjs`）以 3 秒间隔发送 `HwPositionWithDuration` 100 → 0 → 100 → 0，每条 Duration=3000。第一条 100 只学习基准、不写玩具；随后三条下降/上升/下降各触发一组：`[edge] slow Linear move (3000 ms)` → MODE 1（`1e 01`）/ LEVEL 15（`1f 0f`）→ 设备状态通知 `1d=01 1e=01 1f=0f` → `[edge] pulse complete ... stop` → RUN=2（`1d 02`），三组写帧 sn=2..10。说明边沿映射与定时停止在真机上生效；主观手感 / 脉冲时长仍需按个人偏好调 `TF_BHPRO_EDGE_PULSE`。
+
 ## 3. 频率 → LEVEL（档位）
 
 每个 `TICK_S(0.15s)` 计算一次，采样窗口 `WINDOW_S` 默认 3.0s（环境变量限制在 2..4s）：
@@ -81,7 +104,8 @@
 | E | 连续 0↔100（amp 1.00） | MODE 1 | `[mode] -> 1 (rhythm=0 amp=1.00 freq=1.67Hz)` |
 
 备注：每段起始会有一次振幅默认档（如第一段开始 `[mode] -> 1`；D 段起始也有一个 1 档瞬态，等窗口内样本更新为 50↔100 后稳定到 2 档）。设备状态帧确认 1E=02/03/04/01、1F 档位随频率变化。
-单测：`buttplug/tests/test_mode_strategy.py`、`buttplug/tests/test_bridge_logic.py` 全部通过。
+单测：`buttplug/tests/test_mode_strategy.py`、`buttplug/tests/test_bridge_logic.py`、
+`buttplug/tests/test_slow_linear_edge.py` 全部通过。
 
 ## 6. 注意事项
 
@@ -89,6 +113,7 @@
 - Intiface 12345 是单客户端；探针/测试客户端断开会让 Intiface 重建服务器并丢掉 WebSocket 设备记录：
   **先杀旧桥接 python，再重启 intiface_central.exe，再启动桥接**（重启后约 20s 出现 `Device Added: 0 - Kinky Makers OSSM`）。
 - `TF_BHPRO_AUTO_MODE=0` 可关闭模式自动选择，回到固定 `TF_BHPRO_MODE`。
+- 慢速边沿脉冲是开环“开一会儿再停”，不是定位；MODE 1 / LEVEL 取移动幅度，暂停风格由设备固有周期决定，不选 MODE 2–4。
 
 ## 7. 环境变量（全部可选）
 
@@ -112,3 +137,5 @@
 | TF_BHPRO_MODE_DWELL | 2.0 | 两次自动模式切换最短间隔秒 |
 | TF_BHPRO_MODE_VOTES | 2 | 节奏投票最少票数 |
 | TF_BHPRO_RHYTHM_STALE | 12.0 | 无新暂停多久后节奏记忆过期 |
+| TF_BHPRO_EDGE_MIN_DUR | WINDOW_S（3.0） | duration ≥ 此秒数的 Linear 移动走边沿单次脉冲；0=关闭 |
+| TF_BHPRO_EDGE_PULSE | 0.45 | 边沿脉冲写入成功后额外保持秒数，之后 STOP |

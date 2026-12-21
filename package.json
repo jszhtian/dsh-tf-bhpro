@@ -25,6 +25,7 @@
     "buttplug/tests/test_bridge_logic.py",
     "buttplug/tests/test_mode_strategy.py",
     "buttplug/tests/test_reconnect_logic.py",
+    "buttplug/tests/test_slow_linear_edge.py",
     "docs/linear-mode-strategy.md",
     "docs/PROTOCOL.zh-CN.md",
     "docs/qrcode.png",

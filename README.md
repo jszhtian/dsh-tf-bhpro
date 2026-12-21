@@ -156,7 +156,7 @@ buttplug/tf_bhpro_bridge.py  ──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPR
 | 对外输出 | 值域 | 桥接行为 |
 | --- | --- | --- |
 | `Oscillate` | 0–100 | 直接速度：映射到设备 1–15 档（`round(speed * 15 / 100)`，非零时下限 1 档）；速度 0 发送 STOP |
-| `HwPositionWithDuration` | 位置 0–100，时长毫秒 | 行程模拟：记住最后位置，根据运动频率自动选 1–15 档；v3 客户端的 `LinearCmd` 会由 Buttplug 转成该输出 |
+| `HwPositionWithDuration` | 位置 0–100，时长毫秒 | 行程模拟：短时长移动按运动频率选 1–15 档；长时长（≥ 窗口）的 target 变化按上/下沿各触发一次 MODE 1 短脉冲；v3 客户端的 `LinearCmd` 会由 Buttplug 转成该输出 |
 
 - 设备类型是内置 `ossm` 单特征设备，同时声明 **Oscillate** 和 **HwPositionWithDuration (Linear)** 两种输出。
 - 桥接采用“最新值优先（latest-wins）”，不积压命令队列；相邻两次 BLE 写帧至少间隔 `TF_BHPRO_FRAME_GAP=0.35s`。Oscillate 是直接速度，响应最快；Linear 需要采样窗口估算频率，刚起步时档位逐步爬升属于正常现象。
@@ -164,7 +164,8 @@ buttplug/tf_bhpro_bridge.py  ──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPR
 
 ### 9.2 Linear 转换与自动模式
 
-- **频率 → 档位**：默认用 3.0 秒窗口（`TF_BHPRO_WINDOW`，限制在 2–4 秒）估算往返频率，经 α=0.5 的 EMA 平滑后，把 `TF_BHPRO_FREQ_MIN`–`TF_BHPRO_FREQ_MAX`（默认 1.0–2.5 Hz）线性映射到设备的 LEVEL 1–15。
+- **频率 → 档位（短于阈值的移动）**：默认用 3.0 秒窗口（`TF_BHPRO_WINDOW`，限制在 2–4 秒）估算往返频率，经 α=0.5 的 EMA 平滑后，把 `TF_BHPRO_FREQ_MIN`–`TF_BHPRO_FREQ_MAX`（默认 1.0–2.5 Hz）线性映射到设备的 LEVEL 1–15。
+- **慢速移动 / 长时长边沿（Intiface Toggle Oscillation 的 3 秒方波）**：单条命令 duration ≥ `TF_BHPRO_EDGE_MIN_DUR`（默认等于采样窗口 3.0 秒）且位置相对上次命令有变化时，不再凑频率样本，而是上升沿、下降沿**各触发一次 MODE 1 单次脉冲**：LEVEL = `round(|Δ位置| × 15)`（全幅 15 档），writer 执行完 MODE / LEVEL 驱动序列及帧间隔后保持 `TF_BHPRO_EDGE_PULSE=0.45s` 再 STOP（首次 MODE 写入到 STOP 约 1.15–1.3s，LEVEL 写入后约 0.8–0.95s）；同位置 hold 可提前结束脉冲，新边沿覆盖旧脉冲。第一条命令只记住基准位置、不动作，所以 Toggle 的 100 要等下一次目标变化（通常 3 秒后的 0）才首次作动。这是开环短脉冲，不是位置定位；日志以 `[edge]` 开头。
 - **记住最后位置**：Linear 新命令落在上一位置附近（差值不超过 `TF_BHPRO_DEADBAND=0.005`）视为原地保持，等待 `TF_BHPRO_HOLD_GRACE=0.5s` 后停止；收到新的移动命令后自动恢复。
 - **自动模式（默认开启）**优先做节奏投票：Linear 命令之间 0.35–3 秒的静默算一次暂停（此前至少要有 2 次方向翻转）；最近 4 条暂停记录中，对应 3 / 7 / 10 个循环的模式分别投给 MODE 2 / 3 / 4，至少 2 票且不少于最近记录的一半才采用。12 秒没有新暂停后，节奏记忆衰减回振幅分档。
 - **振幅回退分档**（没有节奏证据时）：振幅 ≥0.78 → MODE 1，≥0.50 → MODE 2，≥0.29 → MODE 3，其余 → MODE 4。候选模式要连续 3 个 tick 成立、且距上次切换至少 2 秒（`TF_BHPRO_MODE_DWELL`）。
@@ -243,6 +244,8 @@ buttplug/tf_bhpro_bridge.py  ──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPR
 | `TF_BHPRO_FREQ_MIN` / `TF_BHPRO_FREQ_MAX` | `1.0` / `2.5` | 映射到 LEVEL 1 / LEVEL 15 的频率（Hz） |
 | `TF_BHPRO_IDLE_TIMEOUT` | `1.5` | 无新命令多少秒后自动 STOP；`0` 关闭空闲保护 |
 | `TF_BHPRO_FRAME_GAP` | `0.35` | 相邻两次 BLE 写帧的最小间隔（秒） |
+| `TF_BHPRO_EDGE_MIN_DUR` | `3.0`（等于 `TF_BHPRO_WINDOW`） | Linear 单条 duration ≥ 此值走边沿单次脉冲；`0` 关闭该分支、回到频率逻辑 |
+| `TF_BHPRO_EDGE_PULSE` | `0.45` | writer 完成 MODE / LEVEL 驱动序列后额外保持的秒数，到期 STOP |
 
 ### 9.5 离线回归测试
 
@@ -253,9 +256,10 @@ py -3 buttplug/tests/test_bridge_logic.py
 py -3 buttplug/tests/test_mode_strategy.py
 py -3 buttplug/tests/test_reconnect_logic.py
 py -3 buttplug/tests/test_async_safety.py
+py -3 buttplug/tests/test_slow_linear_edge.py
 ```
 
-四套测试分别覆盖帧编解码与速度/模式辅助函数、Linear 节奏与模式投票策略、BLE 断线重连、来源切换和 GATT 写串行化。开发环境：Windows、Python 3.13、bleak 3.1.0、websockets 17.4、Intiface Central 3.2.2+46；开发时已用真机端到端验证 v4 的 Oscillate / HwPositionWithDuration 命令与 v3 的 `LinearCmd`。
+五套测试分别覆盖帧编解码与速度/模式辅助函数、Linear 节奏与模式投票策略、BLE 断线重连、来源切换和 GATT 写串行化、慢速 Linear 的边沿单次脉冲写帧。慢速边沿脉冲另于 2026-12-21 在真机用 100→0→100→0（Duration=3000ms、每 3 秒一条）验证，下降沿、上升沿、下降沿各写出一组 MODE 1 / LEVEL 15 → STOP，并由设备通知确认。开发环境：Windows、Python 3.13、bleak 3.1.0、websockets 17.4、Intiface Central 3.2.2+46；开发时已用真机端到端验证 v4 的 Oscillate / HwPositionWithDuration 命令与 v3 的 `LinearCmd`。
 
 ### 9.6 常见问题
 
@@ -263,6 +267,7 @@ py -3 buttplug/tests/test_async_safety.py
 - **Intiface 里没有 `Kinky Makers OSSM`**：确认 `Device Websocket Server` 已开启且引擎已重启、用户配置位于上述路径且 JSON 合法、桥接日志有 `[ws] init sent`、Intiface 日志有 `Found protocol "ossm"`；同时确认只运行了一个桥接实例。
 - **游戏能找到设备但游玩无响应**：先看桥接日志是否有 `[cmd] ossm set:speed=...` 或 `[piston]`。当前 OSSM 载体只声明 `Oscillate` 和 `HwPositionWithDuration`，没有 `Vibrate` 特征；客户端如果只发 `VibrateCmd` 会被 Buttplug 以 `UnhandledCommand` 拒绝，需要在客户端/游戏里改选 Oscillate 或 Linear（活塞）输出。另外 Buttplug Server 的 `12345` 端口同一时间只接受一个客户端，游戏连着时其他客户端连不上是正常的。
 - **设备动一下就停**：这是默认 1.5 秒空闲保护；发送新命令即可恢复，长时长的 Linear 命令会自动延长等待。可调大 `TF_BHPRO_IDLE_TIMEOUT`，设为 `0` 关闭。
+- **Intiface 里点 Toggle Oscillation / 3 秒方波没有反应**：滑条要把位置真正改变；桥接日志应有 `[edge] slow Linear move ... pulse` → `[toy] ... 1e 01` / `1f 0f` → `[edge] pulse complete ... stop` / `1d 02`。第一帧只作基准，所以首次动作在目标再次改变后出现；每次短脉冲从首帧 MODE 写入到 STOP 约 1.15–1.3 秒（含 0.35 秒写帧间隔），可用 `TF_BHPRO_EDGE_PULSE` 调保持时间。若日志都没出现，确认运行的是本次修复后的桥接（上述五套离线测试应通过）。
 - **速度变化有延迟**：Linear 依赖 2–4 秒窗口估算频率，起步时档位逐步爬升属正常；BLE 写帧有 0.35 秒最小间隔。Oscillate 为直接速度，响应更快。
 - **Intiface 提示 `Device TF-BHPRO already connected, ignoring new device event` 或设备记录消失**：先关闭桥接，再退出并重启 Intiface Central，等引擎就绪后重新启动桥接。不要同时运行两个桥接。
 
