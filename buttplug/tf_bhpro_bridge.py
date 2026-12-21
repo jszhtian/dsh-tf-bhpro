@@ -367,6 +367,10 @@ class Bridge:
         self.seq = 0
         self.state = SharedState()
         self._pending = asyncio.Event()
+        # Serializes every GATT write (including the startup STOP). The
+        # post-write gap is kept inside the lock so two tasks can never
+        # interleave frames or run back-to-back writes without FRAME_GAP.
+        self._gatt_lock = asyncio.Lock()
         self._mode_stable = 0
         self._mode_changed_at = 0.0
         self._writer_task = None
@@ -381,12 +385,12 @@ class Bridge:
         self.seq = self.seq % 15 + 1
         return self.seq
 
-    async def write_toy(self, prop: int, value: int):
-        sn = self.next_seq()
-        data = frame(sn, prop, value)
-        client = self.client
+    async def _write_toy_locked(self, client, prop: int, value: int):
+        """Write one frame while the caller holds self._gatt_lock."""
         if client is None or not client.is_connected:
             raise BleakError('device not connected')
+        sn = self.next_seq()
+        data = frame(sn, prop, value)
         try:
             await client.write_gatt_char(WRITE_UUID, data, response=False)
         except Exception as exc:
@@ -395,25 +399,34 @@ class Bridge:
         print(f'[toy] sn={sn} frame={data.hex(" ")}', flush=True)
         await asyncio.sleep(FRAME_GAP)
 
+    async def write_toy(self, prop: int, value: int):
+        async with self._gatt_lock:
+            await self._write_toy_locked(self.client, prop, value)
+
     async def apply_speed(self, speed: int):
-        st = self.state
-        mode = st.target_mode()
-        if speed <= 0:
-            if st.running:
-                await self.write_toy(PROP_RUN, STOP_VALUE)
-                st.running = False
+        # Hold the lock for the whole sequence: a MODE/LEVEL pair must not be
+        # split by another writer, and the state updates must match the order
+        # of the BLE frames actually sent.
+        async with self._gatt_lock:
+            st = self.state
+            client = self.client
+            mode = st.target_mode()
+            if speed <= 0:
+                if st.running:
+                    await self._write_toy_locked(client, PROP_RUN, STOP_VALUE)
+                    st.running = False
+                    st.level = 0
+                return
+            target = level_from_speed(speed)
+            if not st.running or st.mode != mode:
+                await self._write_toy_locked(client, PROP_MODE, mode)
+                st.mode = mode
+                # writing MODE makes the toy reset its LEVEL to 3: force a LEVEL write
                 st.level = 0
-            return
-        target = level_from_speed(speed)
-        if not st.running or st.mode != mode:
-            await self.write_toy(PROP_MODE, mode)
-            st.mode = mode
-            # writing MODE makes the toy reset its LEVEL to 3: force a LEVEL write
-            st.level = 0
-        if st.level != target:
-            await self.write_toy(PROP_LEVEL, target)
-            st.level = target
-        st.running = True
+            if st.level != target:
+                await self._write_toy_locked(client, PROP_LEVEL, target)
+                st.level = target
+            st.running = True
 
     async def writer_loop(self):
         st = self.state
@@ -524,12 +537,16 @@ class Bridge:
             await client.start_notify(NOTIFY_UUID, handle_notify)
         except Exception as exc:
             print(f'[toy] notify subscribe failed: {exc!r}', flush=True)
-        self.client = client
         self._ble_lost.clear()
-        await self.write_toy(PROP_RUN, STOP_VALUE)
         st = self.state
-        st.running = False
-        st.level = 0
+        # Send the initialization STOP before publishing the new client, all
+        # while holding the write lock. The writer waits for us, then replays
+        # the latest cached speed against the freshly reset state.
+        async with self._gatt_lock:
+            await self._write_toy_locked(client, PROP_RUN, STOP_VALUE)
+            self.client = client
+            st.running = False
+            st.level = 0
         # a speed cached while the link was down is replayed by the writer
         self._pending.set()
 
@@ -657,6 +674,11 @@ class Bridge:
             if kind == 'linear':
                 _, pos, dur = info
                 st.on_linear_stream(now, pos, dur)
+                # Every Linear frame must wake the writer. The first one can
+                # switch latest_source from osc to linear, making desired()
+                # drop to zero immediately; without this event the previous
+                # output would keep running (especially for a hold command).
+                self._pending.set()
             elif kind == 'osc':
                 speed = info[1]
                 print(f'[cmd] ossm set:speed={speed}', flush=True)
