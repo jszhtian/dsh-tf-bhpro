@@ -139,15 +139,132 @@ write `0000ffb7`, notify `0000ffb8`, 7-byte frames with properties `0x1D`
 
 ## 9. Buttplug / Intiface bridge (optional)
 
-To use TF-BHPRO from Intiface Central, Buttplug clients, or games that speak the
-Buttplug protocol, see [buttplug/INSTALL.md](buttplug/INSTALL.md). The `buttplug/`
-directory bundles the Python BLE <-> Intiface Device Websocket bridge, the Intiface
-user config, a Windows launcher, unit tests, and the integration guide.
+`buttplug/` 目录提供一个**可选**的 Buttplug / Intiface 桥接插件：通过 Intiface Central 的 **Device Websocket Server**，让 Buttplug 客户端和游戏把 TF-BHPRO 识别为内置的 `ossm` 协议设备（通常显示为 **Kinky Makers OSSM**），再由桥接把命令转换成 TF-BHPRO 的 BLE 帧。桥接独立于 DSH 面板运行；不需要修改 Intiface 的安装目录或程序本体，只使用它的用户配置和 WebSocket 设备服务。
 
-- presents TF-BHPRO as the built-in OSSM device with **Oscillate** and
-  **HwPositionWithDuration (Linear)** outputs;
-- maps speed to the device's 15 gear levels and derives gear/mode from Linear motion;
-- reads the BLE address from a local, git-ignored `bridge-config.json`, or scans by name.
+### 9.1 提供的能力
+
+```text
+游戏 / Buttplug 客户端
+  │  ws://127.0.0.1:12345  (Buttplug JSON 协议，同一时间只接受一个客户端)
+  ▼
+Intiface Central (Buttplug Engine)
+  │  ws://127.0.0.1:54817  (Device Websocket Server，双向二进制转发)
+  ▼
+buttplug/tf_bhpro_bridge.py  ──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPRO
+```
+
+| 对外输出 | 值域 | 桥接行为 |
+| --- | --- | --- |
+| `Oscillate` | 0–100 | 直接速度：映射到设备 1–15 档（`round(speed * 15 / 100)`，非零时下限 1 档）；速度 0 发送 STOP |
+| `HwPositionWithDuration` | 位置 0–100，时长毫秒 | 行程模拟：记住最后位置，根据运动频率自动选 1–15 档；v3 客户端的 `LinearCmd` 会由 Buttplug 转成该输出 |
+
+- 设备类型是内置 `ossm` 单特征设备，同时声明 **Oscillate** 和 **HwPositionWithDuration (Linear)** 两种输出。
+- 桥接采用“最新值优先（latest-wins）”，不积压命令队列；相邻两次 BLE 写帧至少间隔 `TF_BHPRO_FRAME_GAP=0.35s`。Oscillate 是直接速度，响应最快；Linear 需要采样窗口估算频率，刚起步时档位逐步爬升属于正常现象。
+- 桥接同时监听 BLE 掉线与 Intiface WebSocket 连接，并按退避策略自动重连；同一时间请只运行一个桥接实例。
+
+### 9.2 Linear 转换与自动模式
+
+- **频率 → 档位**：默认用 3.0 秒窗口（`TF_BHPRO_WINDOW`，限制在 2–4 秒）估算往返频率，经 α=0.5 的 EMA 平滑后，把 `TF_BHPRO_FREQ_MIN`–`TF_BHPRO_FREQ_MAX`（默认 1.0–2.5 Hz）线性映射到设备的 LEVEL 1–15。
+- **记住最后位置**：Linear 新命令落在上一位置附近（差值不超过 `TF_BHPRO_DEADBAND=0.005`）视为原地保持，等待 `TF_BHPRO_HOLD_GRACE=0.5s` 后停止；收到新的移动命令后自动恢复。
+- **自动模式（默认开启）**优先做节奏投票：Linear 命令之间 0.35–3 秒的静默算一次暂停（此前至少要有 2 次方向翻转）；最近 4 条暂停记录中，对应 3 / 7 / 10 个循环的模式分别投给 MODE 2 / 3 / 4，至少 2 票且不少于最近记录的一半才采用。12 秒没有新暂停后，节奏记忆衰减回振幅分档。
+- **振幅回退分档**（没有节奏证据时）：振幅 ≥0.78 → MODE 1，≥0.50 → MODE 2，≥0.29 → MODE 3，其余 → MODE 4。候选模式要连续 3 个 tick 成立、且距上次切换至少 2 秒（`TF_BHPRO_MODE_DWELL`）。
+- **设备模式特性**：MODE 1 连续运行；MODE 2 / 3 / 4 分别每动 3 / 7 / 10 个周期暂停一次（约 0.5–1 秒）。刚进入新节奏时票数还没攒够，可能先按振幅给出临时模式，再稳定到目标模式。
+- **空闲保护**：默认最后一条命令后 1.5 秒无新命令即发送 STOP（`TF_BHPRO_IDLE_TIMEOUT`；Linear 还会延长到 `max(1.5, 该命令时长 + 0.5s)`），设为 `0` 可关闭。
+
+完整设计与端到端测试记录见 [docs/linear-mode-strategy.md](docs/linear-mode-strategy.md)。
+
+### 9.3 首次安装与启动（Windows）
+
+前提：Windows 10/11 蓝牙支持 BLE；Python 3.10+；[Intiface Central](https://intiface.com/central/) 3.2.2+（开发时用 3.2.2+46）；TF-BHPRO 已开机、靠近电脑且未被手机蓝牙占用。
+
+1. **安装 Python 依赖**（在仓库根目录）：
+
+   ```powershell
+   py -3 -m pip install -r buttplug/requirements.txt
+   ```
+
+   依赖为 `bleak` 与 `websockets`（开发时实测 bleak 3.1.0、websockets 17.4）。
+
+2. **准备本机 BLE 地址配置**：
+
+   ```powershell
+   Copy-Item buttplug/bridge-config.example.json buttplug/bridge-config.json
+   ```
+
+   编辑 `buttplug/bridge-config.json`，填入设备地址（`AA:BB:CC:DD:EE:FF` 为占位示例）：
+
+   ```json
+   {
+     "address": "AA:BB:CC:DD:EE:FF"
+   }
+   ```
+
+   `address` 留空则按设备名扫描（TF-BHPRO / BHPRO / 春风 / CHUNFENG 等）。优先级：环境变量 `TF_BHPRO_ADDRESS` > `bridge-config.json` > 扫描。`bridge-config.json` 已被 `.gitignore` 忽略，也不在 npm 文件白名单内，**不要提交真实地址**。
+
+3. **写入 Intiface 用户配置**：完全退出 Intiface Central（包括托盘图标），备份 `%APPDATA%\com.nonpolynomial\intiface_central\config\buttplug-user-device-config-v5.json`（如果存在），再把本仓库的 [buttplug/buttplug-user-device-config-v5.json](buttplug/buttplug-user-device-config-v5.json) 复制到该位置。这个文件只给内置 `ossm` 协议增加名为 `TF-BHPRO` 的 websocket communication。**如果原配置还有其他自定义设备或配置，不要直接覆盖**：先备份，仅合并 `user_configs.protocols.ossm.communication` 中的 `{ "websocket": { "name": "TF-BHPRO" } }`，保留其余内容。
+
+4. **开启 Intiface 的设备 WebSocket 服务**：在 Intiface Central 左侧 **App Modes**（引擎运行中先 Stop Engine 才能改）→ **Advanced/Experimental Settings** → 打开 `Device Websocket Server`；可按需打开 **Server Settings** → `Start Server when Intiface Central Launches`。端口保持默认：Buttplug Server `12345`，Device Websocket Server `54817`。然后启动引擎（Start Engine 或重启 Intiface Central）。
+
+5. **启动桥接**：确保玩具已开机，然后双击 `buttplug/start_bridge.bat`，或在仓库根目录运行：
+
+   ```powershell
+   py -3 -u buttplug/tf_bhpro_bridge.py
+   ```
+
+   正常时桥接窗口会出现 `[config] ... -> address=...`、`[ws] connecting ws://127.0.0.1:54817`、`[ws] init sent: {"identifier": "TF-BHPRO", "address": "TF-BHPRO", "version": 1}`。Intiface 的 **Devices** 页面出现 **Kinky Makers OSSM** 卡片，日志包含 `Found protocol "ossm"`、`User device config found`、`Device Added: 0 - Kinky Makers OSSM` 即成功。
+
+6. **日常使用**：玩具开机 → 启动 Intiface Central 并让引擎运行 → 启动 `start_bridge.bat` → 让游戏或 Buttplug 客户端连接 `ws://127.0.0.1:12345`，选择 **Kinky Makers OSSM**，输出类型选 `Oscillate` 或 `Linear`（活塞）。启动顺序不严格，桥接会自动重试；玩具没开机时桥接不会退出，而是按退避间隔重试扫描/直连。
+
+更详细的图文步骤、配置字段与卸载方法见 [buttplug/INSTALL.md](buttplug/INSTALL.md)。
+
+### 9.4 目录内容与常用配置
+
+| 文件 | 说明 |
+| --- | --- |
+| [buttplug/tf_bhpro_bridge.py](buttplug/tf_bhpro_bridge.py) | 桥接主程序（asyncio + bleak + websockets） |
+| [buttplug/start_bridge.bat](buttplug/start_bridge.bat) | Windows 启动器，自动选择 `py -3` 或 `python` |
+| [buttplug/bridge-config.example.json](buttplug/bridge-config.example.json) | 外部 BLE 地址配置示例；复制为 `bridge-config.json` 后填写 |
+| [buttplug/buttplug-user-device-config-v5.json](buttplug/buttplug-user-device-config-v5.json) | Intiface 用户配置：为内置 `ossm` 添加名为 `TF-BHPRO` 的 websocket 通信 |
+| [buttplug/requirements.txt](buttplug/requirements.txt) | Python 依赖（`bleak`、`websockets`） |
+| [buttplug/tests/](buttplug/tests/) | 桥接逻辑、模式策略、重连、并发安全回归测试（不需要真实设备） |
+| [buttplug/INSTALL.md](buttplug/INSTALL.md) | 完整安装、FAQ、环境变量表与卸载指南 |
+
+常用环境变量（可选，完整列表见安装指南）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TF_BHPRO_WS_URL` | `ws://127.0.0.1:54817` | Intiface Device Websocket Server 地址 |
+| `TF_BHPRO_IDENTIFIER` | `TF-BHPRO` | 桥接 hello 中的 identifier，必须与用户配置的 websocket name 一致 |
+| `TF_BHPRO_ADDRESS` | 读取 `bridge-config.json` | 覆盖配置文件中的 BLE 地址；留空则按名称扫描 |
+| `TF_BHPRO_CONFIG` | 脚本同目录 `bridge-config.json` | 指定另一个本地配置文件路径 |
+| `TF_BHPRO_AUTO_MODE` | `1` | `1` 根据 Linear 数据自动选 MODE 1–4；`0` 固定用 `TF_BHPRO_MODE` |
+| `TF_BHPRO_MODE` | `1` | 关闭自动模式时使用的固定模式（1–4） |
+| `TF_BHPRO_WINDOW` | `3.0` | Linear 采样窗口秒数（限制在 2–4） |
+| `TF_BHPRO_FREQ_MIN` / `TF_BHPRO_FREQ_MAX` | `1.0` / `2.5` | 映射到 LEVEL 1 / LEVEL 15 的频率（Hz） |
+| `TF_BHPRO_IDLE_TIMEOUT` | `1.5` | 无新命令多少秒后自动 STOP；`0` 关闭空闲保护 |
+| `TF_BHPRO_FRAME_GAP` | `0.35` | 相邻两次 BLE 写帧的最小间隔（秒） |
+
+### 9.5 离线回归测试
+
+在仓库根目录运行（不需要连接玩具或 Intiface）：
+
+```powershell
+py -3 buttplug/tests/test_bridge_logic.py
+py -3 buttplug/tests/test_mode_strategy.py
+py -3 buttplug/tests/test_reconnect_logic.py
+py -3 buttplug/tests/test_async_safety.py
+```
+
+四套测试分别覆盖帧编解码与速度/模式辅助函数、Linear 节奏与模式投票策略、BLE 断线重连、来源切换和 GATT 写串行化。开发环境：Windows、Python 3.13、bleak 3.1.0、websockets 17.4、Intiface Central 3.2.2+46；开发时已用真机端到端验证 v4 的 Oscillate / HwPositionWithDuration 命令与 v3 的 `LinearCmd`。
+
+### 9.6 常见问题
+
+- **找不到或连不上设备**：确认玩具已开机、手机 App 已断开蓝牙。桥接会打印 `[toy] connect failed: ...; retrying in Ns` 并按 1→2→4→8→10 秒退避，不会退出；开机后自动连上。地址变化时改 `bridge-config.json`，或把地址留空按名称扫描。
+- **Intiface 里没有 `Kinky Makers OSSM`**：确认 `Device Websocket Server` 已开启且引擎已重启、用户配置位于上述路径且 JSON 合法、桥接日志有 `[ws] init sent`、Intiface 日志有 `Found protocol "ossm"`；同时确认只运行了一个桥接实例。
+- **游戏能找到设备但游玩无响应**：先看桥接日志是否有 `[cmd] ossm set:speed=...` 或 `[piston]`。当前 OSSM 载体只声明 `Oscillate` 和 `HwPositionWithDuration`，没有 `Vibrate` 特征；客户端如果只发 `VibrateCmd` 会被 Buttplug 以 `UnhandledCommand` 拒绝，需要在客户端/游戏里改选 Oscillate 或 Linear（活塞）输出。另外 Buttplug Server 的 `12345` 端口同一时间只接受一个客户端，游戏连着时其他客户端连不上是正常的。
+- **设备动一下就停**：这是默认 1.5 秒空闲保护；发送新命令即可恢复，长时长的 Linear 命令会自动延长等待。可调大 `TF_BHPRO_IDLE_TIMEOUT`，设为 `0` 关闭。
+- **速度变化有延迟**：Linear 依赖 2–4 秒窗口估算频率，起步时档位逐步爬升属正常；BLE 写帧有 0.35 秒最小间隔。Oscillate 为直接速度，响应更快。
+- **Intiface 提示 `Device TF-BHPRO already connected, ignoring new device event` 或设备记录消失**：先关闭桥接，再退出并重启 Intiface Central，等引擎就绪后重新启动桥接。不要同时运行两个桥接。
 
 ## License
 
