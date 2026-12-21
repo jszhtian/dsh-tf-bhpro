@@ -333,11 +333,20 @@ class SharedState:
         self.last_linear_time = now
         self.last_linear_dur_s = max(dur_ms, 50) / 1000.0
         if self.prev_pos is None:
-            # First command: remember the position; nothing to compare yet.
-            self.prev_pos = p
-            self.lin_state = 'holding'
-            self.hold_since = now
-            return False
+            dur_s = max(dur_ms, 50) / 1000.0
+            if EDGE_MIN_DUR_S > 0 and dur_s + 1e-9 >= EDGE_MIN_DUR_S and p > DEADBAND:
+                # Intiface starts its Linear target at 0 and Toggle Oscillation's
+                # first slow command is 100. Treat an idle bridge's initial target
+                # as 0 so the first rising edge actuates immediately instead of
+                # spending three seconds learning a baseline. Only the slow-edge
+                # path seeds this value; fast commands keep the old baseline rule.
+                self.prev_pos = 0.0
+            else:
+                # First fast / zero command: remember the position; nothing to compare yet.
+                self.prev_pos = p
+                self.lin_state = 'holding'
+                self.hold_since = now
+                return False
         dp = p - self.prev_pos
         if abs(dp) <= DEADBAND:
             # Same position as the previous command -> controller holds here.

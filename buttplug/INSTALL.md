@@ -190,7 +190,7 @@ BLE 地址从脚本同目录的 `bridge-config.json` 读取：
 - 没有节奏证据时按振幅分档：≥0.78 → MODE 1，≥0.50 → MODE 2，≥0.29 → MODE 3，其余 → MODE 4。候选模式需连续 3 个 tick 且满足 2 秒间隔才切换。
 - 设备能力：Mode 1 连续；Mode 2 / 3 / 4 分别每动 3 / 7 / 10 个周期暂停一次。
 - 注意：刚进入新节奏时暂停票数还没攒够，会先按振幅给一个默认模式，之后才稳定到正确模式（正常瞬态）。
-- **慢速 / 长时长 Linear（边沿单次脉冲）**：duration ≥ `EDGE_MIN_DUR` 且位置相对上次变化时，不再估算频率：上、下沿各触发一次短脉冲，强制 MODE 1，LEVEL = round(|Δ位置|×15)（全幅 15 档、移动 60% → 9 档）。writer 完成 MODE / LEVEL 驱动序列后保持 `EDGE_PULSE` 秒再 STOP（软件开环，不定位；从首帧到停止约 1.15–1.3 秒）；新边沿覆盖旧脉冲、同位置 hold 提前结束脉冲。首条命令只记住基准位置、不动作。日志：`[edge] slow Linear move ... pulse`、`[edge] pulse complete ... -> stop`。
+- **慢速 / 长时长 Linear（边沿单次脉冲）**：duration ≥ `EDGE_MIN_DUR` 且位置相对上次变化时，不再估算频率：上、下沿各触发一次短脉冲，强制 MODE 1，LEVEL = round(|Δ位置|×15)（全幅 15 档、移动 60% → 9 档）。writer 完成 MODE / LEVEL 驱动序列后保持 `EDGE_PULSE` 秒再 STOP（软件开环，不定位；从首帧到停止约 1.15–1.3 秒）；新边沿覆盖旧脉冲、同位置 hold 提前结束脉冲。桥接空闲时首条非 0 慢速目标（如 Toggle 的 100）立即按上升沿触发；首条为 0 才只记基准。日志：`[edge] slow Linear move ... pulse`、`[edge] pulse complete ... -> stop`。
 
 ## 六、常见问题
 
@@ -229,5 +229,5 @@ idle 保护：1.5 秒（`TF_BHPRO_IDLE_TIMEOUT`）无新命令会写 STOP；Line
 
 - Windows，Python 3.13，bleak 3.1.0，websockets 17.4，Intiface Central 3.2.2+46。
 - 已用 v4 客户端（Oscillate / HwPositionWithDuration）与 v3 游戏客户端（LinearCmd）端到端验证，真机响应正常。
-- 2026-12-21 追加真机验证长时长 Linear：100→0→100→0、每条 Duration=3000ms、每 3 秒一条；第一条 100 仅基准，之后三个边沿各触发 MODE 1 + LEVEL 15 + 自动 STOP，设备状态通知确认。
+- 2026-12-21 追加真机验证长时长 Linear：100→0→100→0、每条 Duration=3000ms、每 3 秒一条；空闲后第一条 100 即按上升沿触发，四个边沿各触发一次 MODE 1 + LEVEL 15 + 自动 STOP，设备状态通知确认（sn=2..13）。
 - 实测日志：Intiface `Device Added: 0 - Kinky Makers OSSM`；桥接 `[toy] sn=... frame=...` 写出 MODE / LEVEL / RUN 帧。

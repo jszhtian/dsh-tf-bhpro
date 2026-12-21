@@ -40,13 +40,12 @@ Intiface 的 Linear 面板点 **Toggle Oscillation**（Duration 3000ms、范围 
 - **时长**：不按请求里的 3000ms 持续运行。writer 执行完 `apply_speed`（MODE、LEVEL 两帧各带一次 `FRAME_GAP=0.35s` 的尾部等待）后才把 `pulse_until` 设为当前时间 + `TF_BHPRO_EDGE_PULSE=0.45s`，再由 processor 每 `TICK=0.15s` 检查到期并写 `RUN=2`。因此从 **LEVEL 帧写入到 STOP 约 0.8–0.95s**，从 **首帧 MODE 写入（实际开动）到 STOP 约 1.15–1.3s**；`EDGE_PULSE` 是驱动序列完成后的额外保持时间，不是物理总时长。
 - **覆盖与取消**：脉冲期间来的新边沿覆盖旧脉冲（writer 按 generation 只给最新一次计时）；同位置 hold 到达会立刻结束
   脉冲；较短 duration 的新移动命令会退回频率通道并清掉脉冲超时；空闲保护 / 断线重连仍照常生效。
-- **首帧仅学习基准位置**：`prev_pos is None` 时第一条命令只被记住、不触发脉冲（因为不知道此前在哪里）。
-  因此 Toggle 第一次发出的 100 只作为基准，**3 秒后的 0 是第一次可听到/看到的作动**，之后 100 / 0 每个边沿各一次。
+- **空闲启动的首个目标**：`prev_pos is None` 且第一条是慢速、非 0 目标时，按初始目标 0 → 该目标的上升沿**立即触发第一次脉冲**（Intiface 的 Linear 控件默认从 0 开始，Toggle 的首条即 100）；若首条慢速目标是 0 则只记基准，下一次上升到非 0 才触发。快时长首命令仍沿用原基准规则。
 - **关闭**：`TF_BHPRO_EDGE_MIN_DUR=0` 关闭边沿分支（全部回旧频率逻辑）；`TF_BHPRO_EDGE_PULSE=0` 基本不保持脉冲。
 - **日志**：`[edge] slow Linear move (3000 ms) at pos=0.000 -> Mode 1 level=15 pulse`，随后
   `[toy] ... 1e 01`（MODE 1）、`... 1f 0f`（LEVEL 15），到期 `[edge] pulse complete ... -> stop` 与 `... 1d 02`。
-  离线回归见 `buttplug/tests/test_slow_linear_edge.py`（状态机 + 缩放的真实异步 writer/processor 三组脉冲写帧）。
-- **2026-12-21 19:26 真机实测**：v4 客户端（本地验证探针 `long_linear_probe.mjs`）以 3 秒间隔发送 `HwPositionWithDuration` 100 → 0 → 100 → 0，每条 Duration=3000。第一条 100 只学习基准、不写玩具；随后三条下降/上升/下降各触发一组：`[edge] slow Linear move (3000 ms)` → MODE 1（`1e 01`）/ LEVEL 15（`1f 0f`）→ 设备状态通知 `1d=01 1e=01 1f=0f` → `[edge] pulse complete ... stop` → RUN=2（`1d 02`），三组写帧 sn=2..10。说明边沿映射与定时停止在真机上生效；主观手感 / 脉冲时长仍需按个人偏好调 `TF_BHPRO_EDGE_PULSE`。
+  离线回归见 `buttplug/tests/test_slow_linear_edge.py`（状态机 + 缩放的真实异步 writer/processor 四组脉冲写帧：首条 100 起算上升沿，随后 0/100/0）。
+- **2026-12-21 19:30 真机实测**：v4 客户端（本地验证探针 `long_linear_probe.mjs`）以 3 秒间隔发送 `HwPositionWithDuration` 100 → 0 → 100 → 0，每条 Duration=3000。空闲后的第一条 100 立即按 0→100 上升沿触发，随后 0→100→0 的下降/上升/下降也各触发一组，共四组：`[edge] slow Linear move (3000 ms)` → MODE 1（`1e 01`）/ LEVEL 15（`1f 0f`）→ 设备状态通知 `1d=01 1e=01 1f=0f` → `[edge] pulse complete ... stop` → RUN=2（`1d 02`），四组写帧 sn=2..13。说明首条边沿、边沿映射与定时停止在真机上生效；主观手感 / 脉冲时长仍需按个人偏好调 `TF_BHPRO_EDGE_PULSE`。
 
 ## 3. 频率 → LEVEL（档位）
 

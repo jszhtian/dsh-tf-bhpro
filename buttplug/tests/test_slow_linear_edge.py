@@ -22,10 +22,14 @@ def test_edges_both_directions_trigger_one_pulse():
     b.EDGE_MIN_DUR_S = 3.0
     try:
         st = b.SharedState()
-        # Baseline target: previous 0 -> 100 is remembered, not a completed edge yet.
-        assert st.on_linear_stream(0.0, 100, 3000) is False
-        assert st.lin_state == "holding" and st.linear_speed == 0
         st.pending_mode = 3  # auto mode must not win while a pulse is active
+        # First Toggle command 0 -> 100 from an idle bridge: the assumed initial
+        # target 0 makes this a rising edge, so it pulses immediately.
+        assert st.on_linear_stream(0.0, 100, 3000) is True
+        assert st.lin_state == "pulsing" and st.linear_speed == 100
+        assert st.pulse_until == float("inf")  # writer has not armed it yet
+        assert st.target_mode() == 1
+        st.pulse_until = 0.5  # pretend the writer applied the drive frames
         # Falling edge 100 -> 0: one pulse.
         assert st.on_linear_stream(3.0, 0, 3000) is True
         assert st.lin_state == "pulsing" and st.linear_speed == 100
@@ -38,6 +42,10 @@ def test_edges_both_directions_trigger_one_pulse():
         assert st.pulse_until == float("inf") and st.target_mode() == 1
         st.pulse_until = 6.5
         assert st.on_linear_stream(9.0, 0, 3000) is True
+        # A first target of 0 is only a baseline; the following rise still pulses.
+        st = b.SharedState()
+        assert st.on_linear_stream(0.0, 0, 3000) is False
+        assert st.on_linear_stream(3.0, 100, 3000) is True
         print("edge directions test OK")
     finally:
         b.EDGE_MIN_DUR_S = old
@@ -127,11 +135,11 @@ async def test_square_wave_writes_short_mode1_pulses():
         bridge.process_commands("stream:100:160")
         await asyncio.sleep(0.16)
         bridge.process_commands("stream:0:160")
-        # Three pulses per second is scaled much faster than the real 3 s UI case.
-        await wait_for(lambda: len(fake.writes) >= 9 and not bridge.state.running)
+        # Four edges (first rise, fall, rise, fall); scaled much faster than the real 3 s UI case.
+        await wait_for(lambda: len(fake.writes) >= 12 and not bridge.state.running)
         await asyncio.sleep(0.03)
         got = [(w[4], w[5]) for w in fake.writes]
-        expected = [(b.PROP_MODE, 1), (b.PROP_LEVEL, 15), (b.PROP_RUN, b.STOP_VALUE)] * 3
+        expected = [(b.PROP_MODE, 1), (b.PROP_LEVEL, 15), (b.PROP_RUN, b.STOP_VALUE)] * 4
         assert got == expected, got
         assert bridge.state.linear_speed == 0
         assert bridge.state.lin_state in ("holding", "idle")
