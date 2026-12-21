@@ -10,10 +10,12 @@ Run:  py -3 buttplug/tests/test_slow_linear_edge.py
 import asyncio
 import importlib.util
 import pathlib
+import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("tf_bhpro_bridge", HERE.parent / "tf_bhpro_bridge.py")
 b = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = b  # facade needs its module object for the settings proxy
 spec.loader.exec_module(b)
 
 

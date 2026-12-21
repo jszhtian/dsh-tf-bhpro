@@ -15,15 +15,20 @@
 
 ```
 游戏 / Buttplug 客户端 ──ws://127.0.0.1:12345──▶ Intiface Central (Engine)
-Intiface Central ──Device Websocket Server ws://127.0.0.1:54817──▶ tf_bhpro_bridge.py
-tf_bhpro_bridge.py ──BLE GATT 服务 0000ffac / 写 FFB7──▶ TF-BHPRO
+Intiface Central ──Device Websocket Server ws://127.0.0.1:54817──▶ tf_bhpro_bridge.py（入口 / facade）
+tf_bhpro_engine.py + tf_bhpro_core.py + tf_bhpro_hal.py ──BLE GATT 服务 0000ffac / 写 FFB7──▶ TF-BHPRO
 ```
 
 ## 一、目录内容
 
 | 文件 | 说明 |
 | --- | --- |
-| `tf_bhpro_bridge.py` | 桥接主程序（Python，asyncio + bleak + websockets） |
+| `tf_bhpro_bridge.py` | 可执行入口 / 兼容 facade（保持旧的 import、可调参数名和 `start_bridge.bat` 不改） |
+| `tf_bhpro_engine.py` | 编排层 `Bridge`：writer、Linear tick、空闲看门狗、最新值优先调度 |
+| `tf_bhpro_core.py` | 纯算法与 `SharedState`（频率/振幅、节奏投票、慢速边沿脉冲），无 I/O |
+| `tf_bhpro_hal.py` | BLE HAL：原生帧、GATT 写锁、MODE/LEVEL/RUN 顺序、扫描与自动重连 |
+| `tf_bhpro_intiface.py` | Intiface Device WebSocket 适配：握手、ping/pong、OSSM 命令解码 |
+| `tf_bhpro_settings.py` | 外部 JSON 地址 / 环境变量，汇总为各层共享的 `Settings` |
 | `start_bridge.bat` | Windows 启动脚本（自动找 `py -3` 或 `python`，退出时保留窗口） |
 | `bridge-config.json` | 本机外部配置：玩具 BLE 地址（从 `bridge-config.example.json` 复制后填写）；已在 `.gitignore` 中，不随仓库提交 |
 | `bridge-config.example.json` | 外部配置示例：地址默认留空，此时桥接按名称扫描设备 |
@@ -31,7 +36,7 @@ tf_bhpro_bridge.py ──BLE GATT 服务 0000ffac / 写 FFB7──▶ TF-BHPRO
 | `buttplug-user-device-config-v5.json` | Intiface 用户配置：只给内置 `ossm` 协议加一条 WebSocket 通信名 `TF-BHPRO` |
 | `INSTALL.md` | 本安装指南 |
 
-更完整的 Linear → 档位 / 模式转换设计与实测记录见仓库的 `docs/linear-mode-strategy.md`。
+更完整的 Linear → 档位 / 模式转换设计与实测记录见仓库的 `docs/linear-mode-strategy.md`；分层、公共 API 与并发不变量见 `docs/architecture.md`。启动命令、用户配置、`bridge-config.json` 与 `start_bridge.bat` 均未变化；保留上面列出的全部 `.py` 文件在同一目录即可。
 
 ## 二、前提条件
 

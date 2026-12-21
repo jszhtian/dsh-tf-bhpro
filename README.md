@@ -150,7 +150,7 @@ write `0000ffb7`, notify `0000ffb8`, 7-byte frames with properties `0x1D`
 Intiface Central (Buttplug Engine)
   │  ws://127.0.0.1:54817  (Device Websocket Server，双向二进制转发)
   ▼
-buttplug/tf_bhpro_bridge.py  ──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPRO
+buttplug/tf_bhpro_bridge.py（engine + HAL 等模块）──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPRO
 ```
 
 | 对外输出 | 值域 | 桥接行为 |
@@ -172,7 +172,7 @@ buttplug/tf_bhpro_bridge.py  ──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPR
 - **设备模式特性**：MODE 1 连续运行；MODE 2 / 3 / 4 分别每动 3 / 7 / 10 个周期暂停一次（约 0.5–1 秒）。刚进入新节奏时票数还没攒够，可能先按振幅给出临时模式，再稳定到目标模式。
 - **空闲保护**：默认最后一条命令后 1.5 秒无新命令即发送 STOP（`TF_BHPRO_IDLE_TIMEOUT`；Linear 还会延长到 `max(1.5, 该命令时长 + 0.5s)`），设为 `0` 可关闭。
 
-完整设计与端到端测试记录见 [docs/linear-mode-strategy.md](docs/linear-mode-strategy.md)。
+完整设计与端到端测试记录见 [docs/linear-mode-strategy.md](docs/linear-mode-strategy.md)；模块边界、公共 API 与并发不变量见 [docs/architecture.md](docs/architecture.md)。
 
 ### 9.3 首次安装与启动（Windows）
 
@@ -222,12 +222,17 @@ buttplug/tf_bhpro_bridge.py  ──BLE GATT 0000ffac / 写 FFB7──▶ TF-BHPR
 
 | 文件 | 说明 |
 | --- | --- |
-| [buttplug/tf_bhpro_bridge.py](buttplug/tf_bhpro_bridge.py) | 桥接主程序（asyncio + bleak + websockets） |
+| [buttplug/tf_bhpro_bridge.py](buttplug/tf_bhpro_bridge.py) | 可执行入口 / 兼容 facade；旧 import 路径与可调参数名不变，业务逻辑已按职责拆分 |
+| [buttplug/tf_bhpro_engine.py](buttplug/tf_bhpro_engine.py) | 编排层 `Bridge`：writer、Linear tick、空闲看门狗、最新值优先调度 |
+| [buttplug/tf_bhpro_core.py](buttplug/tf_bhpro_core.py) | 纯算法与 `SharedState`：频率/振幅、节奏投票、慢速边沿脉冲；无 I/O |
+| [buttplug/tf_bhpro_hal.py](buttplug/tf_bhpro_hal.py) | BLE HAL：原生帧、GATT 写锁、MODE/LEVEL/RUN 顺序、扫描与重连（唯一 import bleak） |
+| [buttplug/tf_bhpro_intiface.py](buttplug/tf_bhpro_intiface.py) | Intiface Device WebSocket 适配：init、ping/pong、OSSM 命令解码 |
+| [buttplug/tf_bhpro_settings.py](buttplug/tf_bhpro_settings.py) | 外部 JSON 地址 / 环境变量 → 各层共享的 `Settings` |
 | [buttplug/start_bridge.bat](buttplug/start_bridge.bat) | Windows 启动器，自动选择 `py -3` 或 `python` |
 | [buttplug/bridge-config.example.json](buttplug/bridge-config.example.json) | 外部 BLE 地址配置示例；复制为 `bridge-config.json` 后填写 |
 | [buttplug/buttplug-user-device-config-v5.json](buttplug/buttplug-user-device-config-v5.json) | Intiface 用户配置：为内置 `ossm` 添加名为 `TF-BHPRO` 的 websocket 通信 |
 | [buttplug/requirements.txt](buttplug/requirements.txt) | Python 依赖（`bleak`、`websockets`） |
-| [buttplug/tests/](buttplug/tests/) | 桥接逻辑、模式策略、重连、并发安全回归测试（不需要真实设备） |
+| [buttplug/tests/](buttplug/tests/) | 桥接逻辑、模式策略、重连、并发安全、慢速边沿与架构边界回归测试（不需要真实设备） |
 | [buttplug/INSTALL.md](buttplug/INSTALL.md) | 完整安装、FAQ、环境变量表与卸载指南 |
 
 常用环境变量（可选，完整列表见安装指南）：
@@ -257,9 +262,10 @@ py -3 buttplug/tests/test_mode_strategy.py
 py -3 buttplug/tests/test_reconnect_logic.py
 py -3 buttplug/tests/test_async_safety.py
 py -3 buttplug/tests/test_slow_linear_edge.py
+py -3 buttplug/tests/test_architecture.py
 ```
 
-五套测试分别覆盖帧编解码与速度/模式辅助函数、Linear 节奏与模式投票策略、BLE 断线重连、来源切换和 GATT 写串行化、慢速 Linear 的边沿单次脉冲写帧。慢速边沿脉冲另于 2026-12-21 在真机用 100→0→100→0（Duration=3000ms、每 3 秒一条）验证，下降沿、上升沿、下降沿各写出一组 MODE 1 / LEVEL 15 → STOP，并由设备通知确认。开发环境：Windows、Python 3.13、bleak 3.1.0、websockets 17.4、Intiface Central 3.2.2+46；开发时已用真机端到端验证 v4 的 Oscillate / HwPositionWithDuration 命令与 v3 的 `LinearCmd`。
+六套测试分别覆盖帧编解码与速度/模式辅助函数、Linear 节奏与模式投票策略、BLE 断线重连、来源切换和 GATT 写串行化、慢速 Linear 的边沿单次脉冲写帧，以及模块导入边界、facade 公共契约与独立 HAL 状态机。慢速边沿脉冲另于 2026-12-21 在真机用 100→0→100→0（Duration=3000ms、每 3 秒一条）验证，下降沿、上升沿、下降沿各写出一组 MODE 1 / LEVEL 15 → STOP，并由设备通知确认。开发环境：Windows、Python 3.13、bleak 3.1.0、websockets 17.4、Intiface Central 3.2.2+46；开发时已用真机端到端验证 v4 的 Oscillate / HwPositionWithDuration 命令与 v3 的 `LinearCmd`。拆分后六套测试全部通过；另经新的模块入口做真机冒烟验证，v4 列出 `Kinky Makers OSSM`，`Oscillate` 40→0 与慢速 `HwPositionWithDuration` 命令收到 `Ok`，并观察到 MODE 1 / LEVEL 15 脉冲、STOP 及 FFB8 状态通知。
 
 ### 9.6 常见问题
 
@@ -267,7 +273,7 @@ py -3 buttplug/tests/test_slow_linear_edge.py
 - **Intiface 里没有 `Kinky Makers OSSM`**：确认 `Device Websocket Server` 已开启且引擎已重启、用户配置位于上述路径且 JSON 合法、桥接日志有 `[ws] init sent`、Intiface 日志有 `Found protocol "ossm"`；同时确认只运行了一个桥接实例。
 - **游戏能找到设备但游玩无响应**：先看桥接日志是否有 `[cmd] ossm set:speed=...` 或 `[piston]`。当前 OSSM 载体只声明 `Oscillate` 和 `HwPositionWithDuration`，没有 `Vibrate` 特征；客户端如果只发 `VibrateCmd` 会被 Buttplug 以 `UnhandledCommand` 拒绝，需要在客户端/游戏里改选 Oscillate 或 Linear（活塞）输出。另外 Buttplug Server 的 `12345` 端口同一时间只接受一个客户端，游戏连着时其他客户端连不上是正常的。
 - **设备动一下就停**：这是默认 1.5 秒空闲保护；发送新命令即可恢复，长时长的 Linear 命令会自动延长等待。可调大 `TF_BHPRO_IDLE_TIMEOUT`，设为 `0` 关闭。
-- **Intiface 里点 Toggle Oscillation / 3 秒方波没有反应**：滑条要把位置真正改变；桥接日志应有 `[edge] slow Linear move ... pulse` → `[toy] ... 1e 01` / `1f 0f` → `[edge] pulse complete ... stop` / `1d 02`。桥接空闲时首条非 0 慢速目标（如 Toggle 发出的 100）会立即按上升沿触发；首条为 0 时只记基准。每次短脉冲从首帧 MODE 写入到 STOP 约 1.15–1.3 秒（含 0.35 秒写帧间隔），可用 `TF_BHPRO_EDGE_PULSE` 调保持时间。若日志都没出现，确认运行的是本次修复后的桥接（上述五套离线测试应通过）。
+- **Intiface 里点 Toggle Oscillation / 3 秒方波没有反应**：滑条要把位置真正改变；桥接日志应有 `[edge] slow Linear move ... pulse` → `[toy] ... 1e 01` / `1f 0f` → `[edge] pulse complete ... stop` / `1d 02`。桥接空闲时首条非 0 慢速目标（如 Toggle 发出的 100）会立即按上升沿触发；首条为 0 时只记基准。每次短脉冲从首帧 MODE 写入到 STOP 约 1.15–1.3 秒（含 0.35 秒写帧间隔），可用 `TF_BHPRO_EDGE_PULSE` 调保持时间。若日志都没出现，确认运行的是本次修复后的桥接（上述六套离线测试应通过）。
 - **速度变化有延迟**：Linear 依赖 2–4 秒窗口估算频率，起步时档位逐步爬升属正常；BLE 写帧有 0.35 秒最小间隔。Oscillate 为直接速度，响应更快。
 - **Intiface 提示 `Device TF-BHPRO already connected, ignoring new device event` 或设备记录消失**：先关闭桥接，再退出并重启 Intiface Central，等引擎就绪后重新启动桥接。不要同时运行两个桥接。
 

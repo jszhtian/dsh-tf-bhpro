@@ -6,11 +6,13 @@ overlapping writes. Run:  py -3 buttplug/tests/test_async_safety.py
 import asyncio
 import importlib.util
 import pathlib
+import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("tf_bhpro_bridge", HERE.parent / "tf_bhpro_bridge.py")
 bridge = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = bridge  # facade needs its module object for the settings proxy
 spec.loader.exec_module(bridge)
 
 STOP = bridge.frame(1, bridge.PROP_RUN, bridge.STOP_VALUE)

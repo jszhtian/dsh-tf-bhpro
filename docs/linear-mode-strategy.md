@@ -1,6 +1,6 @@
 # TF-BHPRO × OSSM 载体：Linear → 档位 / 模式转换策略
 
-状态：2026-12-21 已实现（`buttplug/tf_bhpro_bridge.py`）并端到端实测通过。
+状态：2026-12-21 已实现并端到端实测通过。算法与状态机位于 `buttplug/tf_bhpro_core.py`，调度与编排位于 `buttplug/tf_bhpro_engine.py`，HAL 位于 `buttplug/tf_bhpro_hal.py`，入口与兼容 facade 仍是 `buttplug/tf_bhpro_bridge.py`；分层说明见 `docs/architecture.md`。
 
 ## 1. 载体与数据流
 
