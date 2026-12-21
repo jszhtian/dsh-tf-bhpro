@@ -5,3 +5,6 @@ toy-calls.log
 __pycache__/
 *.pyc
 .DS_Store
+
+# local bridge config (contains the real BLE address)
+bridge-config.json

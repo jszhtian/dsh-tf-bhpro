@@ -137,6 +137,18 @@ write `0000ffb7`, notify `0000ffb8`, 7-byte frames with properties `0x1D`
 | `ModuleNotFoundError: bleak` | `pip install bleak` |
 | `TOY_ADDRESS is not set` | fill `address` in `cordis.patch.yml` |
 
+## 9. Buttplug / Intiface bridge (optional)
+
+To use TF-BHPRO from Intiface Central, Buttplug clients, or games that speak the
+Buttplug protocol, see [buttplug/INSTALL.md](buttplug/INSTALL.md). The `buttplug/`
+directory bundles the Python BLE <-> Intiface Device Websocket bridge, the Intiface
+user config, a Windows launcher, unit tests, and the integration guide.
+
+- presents TF-BHPRO as the built-in OSSM device with **Oscillate** and
+  **HwPositionWithDuration (Linear)** outputs;
+- maps speed to the device's 15 gear levels and derives gear/mode from Linear motion;
+- reads the BLE address from a local, git-ignored `bridge-config.json`, or scans by name.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

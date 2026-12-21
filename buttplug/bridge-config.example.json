@@ -1,0 +1,4 @@
+{
+  "_comment": "Copy to bridge-config.json and put your device BLE address here (e.g. AA:BB:CC:DD:EE:FF). Leave empty to scan by name.",
+  "address": ""
+}

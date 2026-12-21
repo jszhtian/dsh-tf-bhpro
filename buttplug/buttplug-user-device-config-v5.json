@@ -1,0 +1,21 @@
+{
+  "version": {
+    "major": 5,
+    "minor": 57
+  },
+  "user_configs": {
+    "protocols": {
+      "ossm": {
+        "communication": [
+          {
+            "websocket": {
+              "name": "TF-BHPRO"
+            }
+          }
+        ],
+        "configurations": []
+      }
+    },
+    "devices": []
+  }
+}
